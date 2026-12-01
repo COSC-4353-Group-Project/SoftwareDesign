@@ -170,11 +170,6 @@ function LoginPage() {
                         {busy ? "Signing In..." : "Sign In"}
                     </button>
 
-                    {/* type="button" so clicking it doesn't submit the sign-in form */}
-                    <button type="button" className="goog-btn-primary">
-                        {"Continue with Google"}
-                    </button>
-
                     <p className="login-footer">
                         New user? <Link to="/register">Create an account</Link>
                     </p>

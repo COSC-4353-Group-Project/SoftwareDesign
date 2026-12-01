@@ -90,14 +90,11 @@ function AdminDashboard(){
     <div className="admin-page">
         <div className="admin-header">
             <div>
-                <h1>Restaurant Overview :3</h1>
+                <h1>Restaurant Overview</h1>
             </div>
             <div>
                 <h4>1984 Nowhere Atlantis Suite, Middleof</h4>
             </div>
-        </div>
-        <div className="admin-new-service admin-general-box">
-            New Service
         </div>
 
         <div className="admin-layout">
