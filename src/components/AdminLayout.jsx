@@ -76,6 +76,7 @@ export default function AdminLayout() {
             <NavLink to="/admin-board" className="nav-link">Overview</NavLink>
             <NavLink to="/admin-services" className="nav-link">Services</NavLink>
             <NavLink to="/admin-queues" className="nav-link">Queues</NavLink>
+            <NavLink to="/admin-reports" className="nav-link">Reports</NavLink>
           </nav>
 
           {/* pushed to the right edge */}

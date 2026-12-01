@@ -212,8 +212,10 @@ SELECT
 
       -- BUG FIX (Justin, 11-06): joined_at is saved in UTC, so it needs 'localtime' too (like the skips below).
       -- Without it, anyone seated after ~6pm Houston time counted as "tomorrow" and Seated Today missed them.
+      -- BUG FIX (Justin, 11-30): count by when they were SEATED (served_at), not when they joined.
+      -- Someone who joined at 11:50pm and got seated at 12:10am was counted for the wrong day.
       WHEN admin_dash.name = 'Seated Today' THEN (SELECT COUNT(*) FROM queue_entries
-      WHERE status='served' AND date(joined_at, 'localtime') = date('now', 'localtime')) -- date('now') is similar to CURDATE() in SQL
+      WHERE status='served' AND date(served_at, 'localtime') = date('now', 'localtime')) -- date('now') is similar to CURDATE() in SQL
 
       WHEN admin_dash.name = 'Skip Revenue Today' THEN (SELECT COALESCE(SUM(price), 0) FROM queue_skips
       WHERE date(created_at, 'localtime') = date('now', 'localtime'))

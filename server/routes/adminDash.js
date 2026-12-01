@@ -16,15 +16,42 @@ router.get('/', requireAdmin, (req, res) => {
     res.json(listadminDashItem())
 })
 
+// JUSTIN (11-30): dates have to look like 2026-11-30 (what <input type="date"> sends).
+// Anything else made SQLite's date() return NULL, which quietly matched no rows,
+// so the report came back empty instead of saying what was wrong.
+const DATE_FORMAT = /^\d{4}-\d{2}-\d{2}$/
+
+// returns an error message for bad dates, or '' when they're fine (both are optional)
+function checkReportDates(startDate, endDate) {
+    if (startDate !== undefined && !DATE_FORMAT.test(startDate)) {
+        return 'startDate must look like YYYY-MM-DD.'
+    }
+    if (endDate !== undefined && !DATE_FORMAT.test(endDate)) {
+        return 'endDate must look like YYYY-MM-DD.'
+    }
+    if (startDate && endDate && startDate > endDate) {
+        return 'startDate cannot be after endDate.'
+    }
+    return ''
+}
+
 // GET /api/adminDash/report?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD
 router.get('/report', requireAdmin, (req, res) => {
     const { startDate, endDate } = req.query
+    const dateError = checkReportDates(startDate, endDate)
+    if (dateError) {
+        return res.status(400).json({ error: dateError })
+    }
     res.json(generateAdminReport({ startDate, endDate }))
 })
 
 // GET /api/adminDash/report/pdf?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD
 router.get('/report/pdf', requireAdmin, (req, res) => {
     const { startDate, endDate } = req.query
+    const dateError = checkReportDates(startDate, endDate)
+    if (dateError) {
+        return res.status(400).json({ error: dateError })
+    }
     const report = generateAdminReport({ startDate, endDate })
     const dateStr = new Date().toISOString().slice(0, 10)
 
@@ -67,6 +94,32 @@ router.get('/report/pdf', requireAdmin, (req, res) => {
             `${row.serviceName} — Parties: ${row.totalParties}, Served: ${row.servedCount}, Cancelled: ${row.cancelledCount}, Avg Wait: ${waitText}, Skip Revenue: ${revText}`
         )
         doc.moveDown(0.3)
+    })
+
+    // JUSTIN (11-30): customers and their visit history (the required "users + participation history").
+    // pdfkit starts a new page on its own when the text runs past the bottom.
+    doc.moveDown(1)
+    doc.fontSize(12).text('Customers & Visit History', { underline: true })
+    doc.moveDown(0.5)
+
+    if (report.customers.length === 0) {
+        doc.fontSize(10).text('No customer visits in this date range.')
+    }
+
+    report.customers.forEach((customer) => {
+        doc.fontSize(10).fillColor('#000000').text(
+            `${customer.name} — Visits: ${customer.visits}, Served: ${customer.servedCount}, ` +
+            `Cancelled: ${customer.cancelledCount}, Paid to skip: $${customer.totalPaid.toFixed(2)}`
+        )
+        // one grey indented line per visit
+        customer.history.forEach((visit) => {
+            const waitText = visit.waitMinutes != null ? `waited ${visit.waitMinutes} min` : 'no wait recorded'
+            doc.fontSize(9).fillColor('#555555').text(
+                `${visit.date} · ${visit.serviceName} · party of ${visit.partySize} · ${visit.status} · ${waitText} · paid $${visit.paid.toFixed(2)}`,
+                { indent: 16 }
+            )
+        })
+        doc.moveDown(0.4)
     })
 
     doc.end()

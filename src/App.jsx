@@ -9,6 +9,7 @@ import HistoryPage from "./pages/HistoryPage.jsx";
 import AdminDashboard from "./pages/AdminDashboard.jsx";
 import AdminServicesPage from "./pages/AdminServicesPage.jsx";
 import AdminQueuesPage from "./pages/AdminQueuesPage.jsx";
+import AdminReportsPage from "./pages/AdminReportsPage.jsx";
 import JoinQueue from "./pages/JoinQueue.jsx";
 
 // One line per page. Teammates add their route here.
@@ -43,6 +44,7 @@ function App() {
         <Route path="/admin-board" element={<AdminDashboard />} />
         <Route path="/admin-services" element={<AdminServicesPage />} />
         <Route path="/admin-queues" element={<AdminQueuesPage />} />
+        <Route path="/admin-reports" element={<AdminReportsPage />} />
       </Route>
 
       <Route path="*" element={<Navigate to="/" replace />} />

@@ -1,0 +1,1596 @@
+diff --git a/server/data/schema.sql b/server/data/schema.sql
+index 11527a0..67df2eb 100644
+--- a/server/data/schema.sql
++++ b/server/data/schema.sql
+@@ -212,8 +212,10 @@ SELECT
+ 
+       -- BUG FIX (Justin, 11-06): joined_at is saved in UTC, so it needs 'localtime' too (like the skips below).
+       -- Without it, anyone seated after ~6pm Houston time counted as "tomorrow" and Seated Today missed them.
++      -- BUG FIX (Justin, 11-30): count by when they were SEATED (served_at), not when they joined.
++      -- Someone who joined at 11:50pm and got seated at 12:10am was counted for the wrong day.
+       WHEN admin_dash.name = 'Seated Today' THEN (SELECT COUNT(*) FROM queue_entries
+-      WHERE status='served' AND date(joined_at, 'localtime') = date('now', 'localtime')) -- date('now') is similar to CURDATE() in SQL
++      WHERE status='served' AND date(served_at, 'localtime') = date('now', 'localtime')) -- date('now') is similar to CURDATE() in SQL
+ 
+       WHEN admin_dash.name = 'Skip Revenue Today' THEN (SELECT COALESCE(SUM(price), 0) FROM queue_skips
+       WHERE date(created_at, 'localtime') = date('now', 'localtime'))
+diff --git a/server/logic/reportLogic.js b/server/logic/reportLogic.js
+index c460061..c1c0cea 100644
+--- a/server/logic/reportLogic.js
++++ b/server/logic/reportLogic.js
+@@ -1,5 +1,26 @@
+ import { db } from '../data/db.js'
+ 
++// BUG FIX (Justin, 11-30): the queries used to LEFT JOIN queue_skips straight onto queue_entries.
++// A party that bought 2 skips then showed up as 2 rows, so it got counted twice as served
++// (and its wait counted twice in the average). Now the skips get added up per party FIRST,
++// in this subquery, so every party is exactly one row with one "paid" total.
++const SKIP_TOTALS = `
++  LEFT JOIN (
++    SELECT queue_entry_id, SUM(price) AS paid
++    FROM queue_skips
++    GROUP BY queue_entry_id
++  ) AS skip_totals ON skip_totals.queue_entry_id = queue_entries.id
++`
++
++// how long a served party waited, in minutes. NULL when they weren't served
++// (or were served before served_at existed), and AVG() skips NULLs.
++const WAIT_MINUTES = `
++  CASE
++    WHEN queue_entries.status = 'served' AND queue_entries.served_at IS NOT NULL
++    THEN (julianday(queue_entries.served_at) - julianday(queue_entries.joined_at)) * 1440
++  END
++`
++
+ export function generateAdminReport({ startDate, endDate } = {}) {
+   const conditions = []
+   const params = []
+@@ -17,50 +38,41 @@ export function generateAdminReport({ startDate, endDate } = {}) {
+   const serviceJoinDateClause =
+     conditions.length > 0 ? `AND ${conditions.join(' AND ')}` : ''
+ 
++  // Queue usage statistics: totals across every service
+   const summary = db
+     .prepare(
+       `
+       SELECT
+-        COUNT(DISTINCT queue_entries.id) AS totalParties,
++        COUNT(queue_entries.id) AS totalParties,
+         COALESCE(SUM(CASE WHEN queue_entries.status = 'served' THEN 1 ELSE 0 END), 0) AS servedCount,
+         COALESCE(SUM(CASE WHEN queue_entries.status = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelledCount,
+         COALESCE(SUM(CASE WHEN queue_entries.status = 'waiting' THEN 1 ELSE 0 END), 0) AS waitingCount,
+-        ROUND(AVG(
+-          CASE
+-            WHEN queue_entries.status = 'served' AND queue_entries.served_at IS NOT NULL
+-            THEN (julianday(queue_entries.served_at) - julianday(queue_entries.joined_at)) * 1440
+-          END
+-        ), 1) AS avgWaitMinutes,
+-        COALESCE(SUM(queue_skips.price), 0) AS totalBribeRevenue
++        ROUND(AVG(${WAIT_MINUTES}), 1) AS avgWaitMinutes,
++        COALESCE(SUM(skip_totals.paid), 0) AS totalBribeRevenue
+       FROM queue_entries
+-      LEFT JOIN queue_skips ON queue_skips.queue_entry_id = queue_entries.id
++      ${SKIP_TOTALS}
+       ${whereClause}
+     `,
+     )
+     .get(...params)
+ 
++  // Service details and queue activity: the same numbers, one row per service
+   const byService = db
+     .prepare(
+       `
+       SELECT
+         services.id AS serviceId,
+         services.name AS serviceName,
+-        COUNT(DISTINCT queue_entries.id) AS totalParties,
++        COUNT(queue_entries.id) AS totalParties,
+         COALESCE(SUM(CASE WHEN queue_entries.status = 'served' THEN 1 ELSE 0 END), 0) AS servedCount,
+         COALESCE(SUM(CASE WHEN queue_entries.status = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelledCount,
+-        ROUND(AVG(
+-          CASE
+-            WHEN queue_entries.status = 'served' AND queue_entries.served_at IS NOT NULL
+-            THEN (julianday(queue_entries.served_at) - julianday(queue_entries.joined_at)) * 1440
+-          END
+-        ), 1) AS avgWaitMinutes,
+-        COALESCE(SUM(queue_skips.price), 0) AS bribeRevenue
++        ROUND(AVG(${WAIT_MINUTES}), 1) AS avgWaitMinutes,
++        COALESCE(SUM(skip_totals.paid), 0) AS bribeRevenue
+       FROM services
+       LEFT JOIN queue_entries
+         ON queue_entries.service_id = services.id
+         ${serviceJoinDateClause}
+-      LEFT JOIN queue_skips
+-        ON queue_skips.queue_entry_id = queue_entries.id
++      ${SKIP_TOTALS}
+       GROUP BY services.id
+       ORDER BY services.id ASC
+     `,
+@@ -72,5 +84,71 @@ export function generateAdminReport({ startDate, endDate } = {}) {
+     filters: { startDate: startDate || null, endDate: endDate || null },
+     summary,
+     byService,
++    customers: listCustomerHistory(whereClause, params),
+   }
+-}
+\ No newline at end of file
++}
++
++// JUSTIN (11-30): the assignment's first report item, "list of users/customers and their
++// queue participation history". One row per visit (queue entry) in the date range, then
++// grouped by customer in JavaScript so each customer has their totals plus a list of visits.
++// Only customers who joined a line in the range show up, so admins with no visits don't.
++function listCustomerHistory(whereClause, params) {
++  const visits = db
++    .prepare(
++      `
++      SELECT
++        queue_entries.id AS entryId,
++        queue_entries.user_id AS userId,
++        user_profiles.full_name AS name,
++        date(queue_entries.joined_at, 'localtime') AS date,
++        services.name AS serviceName,
++        queue_entries.party_size AS partySize,
++        queue_entries.status AS status,
++        ROUND(${WAIT_MINUTES}, 1) AS waitMinutes,
++        COALESCE(skip_totals.paid, 0) AS paid
++      FROM queue_entries
++      JOIN user_profiles ON user_profiles.user_id = queue_entries.user_id
++      JOIN services ON services.id = queue_entries.service_id
++      ${SKIP_TOTALS}
++      ${whereClause}
++      ORDER BY user_profiles.full_name COLLATE NOCASE ASC, queue_entries.joined_at ASC
++    `,
++    )
++    .all(...params)
++
++  const customers = []
++  // userId -> that customer's object in the list above, so each visit finds its customer
++  const byUserId = {}
++
++  visits.forEach((visit) => {
++    if (!byUserId[visit.userId]) {
++      byUserId[visit.userId] = {
++        userId: visit.userId,
++        name: visit.name,
++        visits: 0,
++        servedCount: 0,
++        cancelledCount: 0,
++        totalPaid: 0,
++        history: [],
++      }
++      customers.push(byUserId[visit.userId])
++    }
++
++    const customer = byUserId[visit.userId]
++    customer.visits += 1
++    if (visit.status === 'served') customer.servedCount += 1
++    if (visit.status === 'cancelled') customer.cancelledCount += 1
++    customer.totalPaid += visit.paid
++    customer.history.push({
++      entryId: visit.entryId,
++      date: visit.date,
++      serviceName: visit.serviceName,
++      partySize: visit.partySize,
++      status: visit.status,
++      waitMinutes: visit.waitMinutes,
++      paid: visit.paid,
++    })
++  })
++
++  return customers
++}
+diff --git a/server/routes/adminDash.js b/server/routes/adminDash.js
+index 1187ade..d631197 100644
+--- a/server/routes/adminDash.js
++++ b/server/routes/adminDash.js
+@@ -16,15 +16,42 @@ router.get('/', requireAdmin, (req, res) => {
+     res.json(listadminDashItem())
+ })
+ 
++// JUSTIN (11-30): dates have to look like 2026-11-30 (what <input type="date"> sends).
++// Anything else made SQLite's date() return NULL, which quietly matched no rows,
++// so the report came back empty instead of saying what was wrong.
++const DATE_FORMAT = /^\d{4}-\d{2}-\d{2}$/
++
++// returns an error message for bad dates, or '' when they're fine (both are optional)
++function checkReportDates(startDate, endDate) {
++    if (startDate !== undefined && !DATE_FORMAT.test(startDate)) {
++        return 'startDate must look like YYYY-MM-DD.'
++    }
++    if (endDate !== undefined && !DATE_FORMAT.test(endDate)) {
++        return 'endDate must look like YYYY-MM-DD.'
++    }
++    if (startDate && endDate && startDate > endDate) {
++        return 'startDate cannot be after endDate.'
++    }
++    return ''
++}
++
+ // GET /api/adminDash/report?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD
+ router.get('/report', requireAdmin, (req, res) => {
+     const { startDate, endDate } = req.query
++    const dateError = checkReportDates(startDate, endDate)
++    if (dateError) {
++        return res.status(400).json({ error: dateError })
++    }
+     res.json(generateAdminReport({ startDate, endDate }))
+ })
+ 
+ // GET /api/adminDash/report/pdf?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD
+ router.get('/report/pdf', requireAdmin, (req, res) => {
+     const { startDate, endDate } = req.query
++    const dateError = checkReportDates(startDate, endDate)
++    if (dateError) {
++        return res.status(400).json({ error: dateError })
++    }
+     const report = generateAdminReport({ startDate, endDate })
+     const dateStr = new Date().toISOString().slice(0, 10)
+ 
+@@ -69,6 +96,32 @@ router.get('/report/pdf', requireAdmin, (req, res) => {
+         doc.moveDown(0.3)
+     })
+ 
++    // JUSTIN (11-30): customers and their visit history (the required "users + participation history").
++    // pdfkit starts a new page on its own when the text runs past the bottom.
++    doc.moveDown(1)
++    doc.fontSize(12).text('Customers & Visit History', { underline: true })
++    doc.moveDown(0.5)
++
++    if (report.customers.length === 0) {
++        doc.fontSize(10).text('No customer visits in this date range.')
++    }
++
++    report.customers.forEach((customer) => {
++        doc.fontSize(10).fillColor('#000000').text(
++            `${customer.name} — Visits: ${customer.visits}, Served: ${customer.servedCount}, ` +
++            `Cancelled: ${customer.cancelledCount}, Paid to skip: $${customer.totalPaid.toFixed(2)}`
++        )
++        // one grey indented line per visit
++        customer.history.forEach((visit) => {
++            const waitText = visit.waitMinutes != null ? `waited ${visit.waitMinutes} min` : 'no wait recorded'
++            doc.fontSize(9).fillColor('#555555').text(
++                `${visit.date} · ${visit.serviceName} · party of ${visit.partySize} · ${visit.status} · ${waitText} · paid $${visit.paid.toFixed(2)}`,
++                { indent: 16 }
++            )
++        })
++        doc.moveDown(0.4)
++    })
++
+     doc.end()
+ })
+ 
+diff --git a/server/tests/adminDashRoutes.test.js b/server/tests/adminDashRoutes.test.js
+new file mode 100644
+index 0000000..26291d8
+--- /dev/null
++++ b/server/tests/adminDashRoutes.test.js
+@@ -0,0 +1,115 @@
++import request from 'supertest'
++import { beforeEach, describe, expect, test } from 'vitest'
++import app from '../app.js'
++import { resetDatabase } from '../data/db.js'
++import { loginUser } from '../logic/authLogic.js'
++import { joinQueue, serveQueueEntry } from '../logic/queueLogic.js'
++
++// JUSTIN (11-30): route tests for /api/adminDash: the 4 stat cards and the reports (JSON + PDF).
++
++let adminToken, userToken
++
++beforeEach(() => {
++  resetDatabase()
++  adminToken = loginUser('Admin', '9035550100').token
++  userToken = loginUser('Justin Hendrix', '7135550123').token
++})
++
++function auth(token) {
++  return { Authorization: `Bearer ${token}` }
++}
++
++// supertest doesn't keep binary bodies (like a PDF) unless it's told to collect the bytes
++function collectBytes(res, done) {
++  const chunks = []
++  res.on('data', (chunk) => chunks.push(chunk))
++  res.on('end', () => done(null, Buffer.concat(chunks)))
++}
++
++function getPdf(query = '') {
++  return request(app)
++    .get(`/api/adminDash/report/pdf${query}`)
++    .set(auth(adminToken))
++    .buffer(true)
++    .parse(collectBytes)
++}
++
++describe('GET /api/adminDash (stat cards)', () => {
++  test('is staff only', async () => {
++    expect((await request(app).get('/api/adminDash')).status).toBe(401)
++    expect((await request(app).get('/api/adminDash').set(auth(userToken))).status).toBe(403)
++  })
++
++  test('Seated Today counts parties served today, not the old seed visits', async () => {
++    const entry = joinQueue(2, 1, 2, 'Dine-in')
++    serveQueueEntry(entry.id)
++
++    const res = await request(app).get('/api/adminDash').set(auth(adminToken))
++    const seated = res.body.find((item) => item.name === 'Seated Today')
++
++    expect(res.status).toBe(200)
++    expect(seated.statistic).toBe(1)
++  })
++
++  test('gets one card by id, and rejects bad or missing ids', async () => {
++    const one = await request(app).get('/api/adminDash/1').set(auth(adminToken))
++    expect(one.status).toBe(200)
++    expect(one.body.name).toBe('Parties Waiting')
++
++    expect((await request(app).get('/api/adminDash/abc').set(auth(adminToken))).status).toBe(400)
++    expect((await request(app).get('/api/adminDash/99').set(auth(adminToken))).status).toBe(404)
++  })
++})
++
++describe('GET /api/adminDash/report', () => {
++  test('is staff only', async () => {
++    expect((await request(app).get('/api/adminDash/report')).status).toBe(401)
++    expect((await request(app).get('/api/adminDash/report').set(auth(userToken))).status).toBe(403)
++  })
++
++  test('sends the totals, services and customers', async () => {
++    const res = await request(app)
++      .get('/api/adminDash/report?startDate=2026-09-01&endDate=2026-09-30')
++      .set(auth(adminToken))
++
++    expect(res.status).toBe(200)
++    expect(res.body.summary.totalParties).toBe(3)
++    expect(res.body.byService).toHaveLength(4)
++    expect(res.body.customers[0]).toMatchObject({ name: 'Justin Hendrix', visits: 3 })
++  })
++
++  test('rejects dates that are not YYYY-MM-DD, or a start after the end', async () => {
++    const bad = await request(app).get('/api/adminDash/report?startDate=yesterday').set(auth(adminToken))
++    expect(bad.status).toBe(400)
++    expect(bad.body.error).toMatch(/startDate/)
++
++    expect((await request(app).get('/api/adminDash/report?endDate=11-30-2026').set(auth(adminToken))).status).toBe(400)
++    expect(
++      (await request(app).get('/api/adminDash/report?startDate=2026-11-30&endDate=2026-11-01').set(auth(adminToken))).status,
++    ).toBe(400)
++  })
++})
++
++describe('GET /api/adminDash/report/pdf', () => {
++  test('downloads a PDF file', async () => {
++    const res = await getPdf('?startDate=2026-09-01&endDate=2026-09-30')
++
++    expect(res.status).toBe(200)
++    expect(res.headers['content-type']).toBe('application/pdf')
++    expect(res.headers['content-disposition']).toMatch(/attachment; filename="bribesmart-report-.*\.pdf"/)
++    // every PDF file starts with these bytes
++    expect(res.body.subarray(0, 5).toString()).toBe('%PDF-')
++  })
++
++  test('still makes a PDF when nobody visited in the range', async () => {
++    const res = await getPdf('?startDate=2025-01-01&endDate=2025-01-31')
++
++    expect(res.status).toBe(200)
++    expect(res.body.subarray(0, 5).toString()).toBe('%PDF-')
++  })
++
++  test('is staff only and checks the dates too', async () => {
++    expect((await request(app).get('/api/adminDash/report/pdf').set(auth(userToken))).status).toBe(403)
++    expect((await request(app).get('/api/adminDash/report/pdf?endDate=soon').set(auth(adminToken))).status).toBe(400)
++  })
++})
+diff --git a/server/tests/reportLogic.test.js b/server/tests/reportLogic.test.js
+new file mode 100644
+index 0000000..2e88910
+--- /dev/null
++++ b/server/tests/reportLogic.test.js
+@@ -0,0 +1,159 @@
++import { beforeEach, describe, expect, test } from 'vitest'
++import { resetDatabase } from '../data/db.js'
++import { registerUser } from '../logic/authLogic.js'
++import { joinQueue, purchaseQueueAdvance, serveQueueEntry } from '../logic/queueLogic.js'
++import { generateAdminReport } from '../logic/reportLogic.js'
++
++// JUSTIN (11-30): tests for the admin report (reportLogic.js).
++// Seed data (db.js): Justin Hendrix has 3 old visits in September 2026:
++//   #1 Dine-in 1-2, served, waited 42 min, no skips
++//   #2 Patio, served, waited 11 min, paid $20 to skip to the front
++//   #3 Bar Seating, cancelled
++
++beforeEach(() => {
++  resetDatabase()
++})
++
++function addGuest(name, phone) {
++  return registerUser({ name, phone, smsOptIn: false }).user
++}
++
++describe('report totals and services', () => {
++  test('adds up the seed visits', () => {
++    const report = generateAdminReport()
++
++    expect(report.summary).toEqual({
++      totalParties: 3,
++      servedCount: 2,
++      cancelledCount: 1,
++      waitingCount: 0,
++      avgWaitMinutes: 26.5, // (42 + 11) / 2
++      totalBribeRevenue: 20,
++    })
++    expect(report.filters).toEqual({ startDate: null, endDate: null })
++  })
++
++  test('has a row for every service, even ones nobody used', () => {
++    const report = generateAdminReport()
++
++    expect(report.byService).toHaveLength(4)
++    expect(report.byService[0]).toMatchObject({
++      serviceId: 1,
++      totalParties: 1,
++      servedCount: 1,
++      avgWaitMinutes: 42,
++      bribeRevenue: 0,
++    })
++    expect(report.byService[1]).toMatchObject({
++      serviceId: 2,
++      totalParties: 0,
++      servedCount: 0,
++      avgWaitMinutes: null,
++    })
++    expect(report.byService[3]).toMatchObject({ serviceId: 4, bribeRevenue: 20 })
++  })
++
++  // the bug this fixes: a party with 2 skips used to be counted as 2 served parties
++  test('counts a party that bought 2 skips only once', () => {
++    const a = addGuest('Anaya', '7135550999')
++    const t = addGuest('Thu', '7135550888')
++    const v = addGuest('Vincent', '7135550777')
++    const first = joinQueue(a.id, 1, 2, 'Dine-in')
++    joinQueue(t.id, 1, 2, 'Dine-in')
++    const third = joinQueue(v.id, 1, 2, 'Dine-in')
++
++    purchaseQueueAdvance(third.id, 'spots', 1) // $6
++    purchaseQueueAdvance(third.id, 'front') // $46 (surge +15% after the first skip)
++    serveQueueEntry(third.id)
++    serveQueueEntry(first.id)
++
++    const dineIn = generateAdminReport().byService[0]
++
++    // seed visit #1 + Anaya + Vincent = 3 served, Thu still waiting
++    expect(dineIn.totalParties).toBe(4)
++    expect(dineIn.servedCount).toBe(3)
++    expect(dineIn.bribeRevenue).toBe(52)
++    expect(generateAdminReport().summary).toMatchObject({
++      totalParties: 6,
++      servedCount: 4,
++      waitingCount: 1,
++      totalBribeRevenue: 72,
++    })
++  })
++})
++
++describe('report date range', () => {
++  test('only counts parties who joined inside the range', () => {
++    // seed visits #1 (Sept 17) and #2 (Sept 19), not #3 (Sept 27)
++    const report = generateAdminReport({ startDate: '2026-09-01', endDate: '2026-09-20' })
++
++    expect(report.summary.totalParties).toBe(2)
++    expect(report.summary.cancelledCount).toBe(0)
++    expect(report.filters).toEqual({ startDate: '2026-09-01', endDate: '2026-09-20' })
++  })
++
++  test('a range with no visits gives zeros and no average', () => {
++    const report = generateAdminReport({ startDate: '2025-01-01', endDate: '2025-01-31' })
++
++    expect(report.summary).toMatchObject({
++      totalParties: 0,
++      servedCount: 0,
++      avgWaitMinutes: null,
++      totalBribeRevenue: 0,
++    })
++    expect(report.byService.every((row) => row.totalParties === 0)).toBe(true)
++    expect(report.customers).toEqual([])
++  })
++
++  test('just a start date means from then until now', () => {
++    const guest = addGuest('Anaya', '7135550999')
++    joinQueue(guest.id, 1, 2, 'Dine-in') // joined today
++
++    const report = generateAdminReport({ startDate: '2026-10-01' })
++
++    expect(report.summary.totalParties).toBe(1) // only today's, the seed visits are from September
++    expect(report.filters).toEqual({ startDate: '2026-10-01', endDate: null })
++  })
++})
++
++describe('customers and their visit history', () => {
++  test('lists each customer with totals and every visit in order', () => {
++    const [justin] = generateAdminReport().customers
++
++    expect(justin).toMatchObject({
++      userId: 2,
++      name: 'Justin Hendrix',
++      visits: 3,
++      servedCount: 2,
++      cancelledCount: 1,
++      totalPaid: 20,
++    })
++    expect(justin.history.map((visit) => visit.entryId)).toEqual([1, 2, 3])
++    expect(justin.history[0]).toMatchObject({ status: 'served', waitMinutes: 42, paid: 0, partySize: 2 })
++    expect(justin.history[1]).toMatchObject({ status: 'served', waitMinutes: 11, paid: 20 })
++    // cancelled visits have no wait
++    expect(justin.history[2]).toMatchObject({ status: 'cancelled', waitMinutes: null, paid: 0 })
++  })
++
++  test('sorts customers by name and leaves out people with no visits', () => {
++    const zoe = addGuest('Zoe', '7135550999')
++    addGuest('Nobody', '7135550888') // registered but never joined a line
++    joinQueue(zoe.id, 3, 1, 'Bar Seating')
++
++    const names = generateAdminReport().customers.map((customer) => customer.name)
++
++    // Admin and Nobody have no visits, so they're not in the list
++    expect(names).toEqual(['Justin Hendrix', 'Zoe'])
++  })
++
++  test('a waiting visit shows up with no wait yet', () => {
++    const zoe = addGuest('Zoe', '7135550999')
++    joinQueue(zoe.id, 3, 1, 'Bar Seating')
++
++    const zoeRow = generateAdminReport().customers.find((customer) => customer.name === 'Zoe')
++
++    expect(zoeRow.history).toEqual([
++      expect.objectContaining({ serviceName: 'Bar Seating', status: 'waiting', waitMinutes: null, paid: 0 }),
++    ])
++  })
++})
+diff --git a/src/App.jsx b/src/App.jsx
+index 3493477..782552e 100644
+--- a/src/App.jsx
++++ b/src/App.jsx
+@@ -9,6 +9,7 @@ import HistoryPage from "./pages/HistoryPage.jsx";
+ import AdminDashboard from "./pages/AdminDashboard.jsx";
+ import AdminServicesPage from "./pages/AdminServicesPage.jsx";
+ import AdminQueuesPage from "./pages/AdminQueuesPage.jsx";
++import AdminReportsPage from "./pages/AdminReportsPage.jsx";
+ import JoinQueue from "./pages/JoinQueue.jsx";
+ 
+ // One line per page. Teammates add their route here.
+@@ -43,6 +44,7 @@ function App() {
+         <Route path="/admin-board" element={<AdminDashboard />} />
+         <Route path="/admin-services" element={<AdminServicesPage />} />
+         <Route path="/admin-queues" element={<AdminQueuesPage />} />
++        <Route path="/admin-reports" element={<AdminReportsPage />} />
+       </Route>
+ 
+       <Route path="*" element={<Navigate to="/" replace />} />
+diff --git a/src/components/AdminLayout.jsx b/src/components/AdminLayout.jsx
+index b937677..ae5ea9b 100644
+--- a/src/components/AdminLayout.jsx
++++ b/src/components/AdminLayout.jsx
+@@ -76,6 +76,7 @@ export default function AdminLayout() {
+             <NavLink to="/admin-board" className="nav-link">Overview</NavLink>
+             <NavLink to="/admin-services" className="nav-link">Services</NavLink>
+             <NavLink to="/admin-queues" className="nav-link">Queues</NavLink>
++            <NavLink to="/admin-reports" className="nav-link">Reports</NavLink>
+           </nav>
+ 
+           {/* pushed to the right edge */}
+diff --git a/src/pages/AdminDashboard.css b/src/pages/AdminDashboard.css
+index 48da17d..cc4efcf 100644
+--- a/src/pages/AdminDashboard.css
++++ b/src/pages/AdminDashboard.css
+@@ -257,109 +257,3 @@
+         grid-template-columns: auto;
+     }
+ }
+-
+-/* Reports section */
+-.admin-report-card {
+-    padding: 20px;
+-    border: 1px solid var(--color-border);
+-    border-radius: 12px;
+-    background: linear-gradient(to bottom, var(--color-surface), var(--color-primary-soft));
+-}
+-
+-.admin-report-title {
+-    margin: 0;
+-    font-size: 20px;
+-}
+-
+-.admin-report-controls {
+-    display: flex;
+-    flex-wrap: wrap;
+-    align-items: flex-end;
+-    gap: 12px;
+-    margin-top: 16px;
+-}
+-
+-.admin-report-field {
+-    display: flex;
+-    flex-direction: column;
+-    gap: 4px;
+-    font-size: 12px;
+-    color: var(--color-muted-foreground);
+-}
+-
+-.admin-report-field input {
+-    height: 36px;
+-    padding: 0 10px;
+-    border: 1px solid var(--color-border);
+-    border-radius: 8px;
+-    background: var(--color-surface);
+-    color: var(--color-foreground);
+-    font: inherit;
+-    font-size: 14px;
+-}
+-
+-.admin-report-actions {
+-    display: flex;
+-    gap: 8px;
+-}
+-
+-.admin-report-error {
+-    margin: 12px 0 0;
+-    font-size: 14px;
+-    color: var(--color-danger);
+-}
+-
+-.admin-report-results {
+-    margin-top: 20px;
+-}
+-
+-.admin-report-summary-grid {
+-    display: grid;
+-    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+-    gap: 12px;
+-    margin-bottom: 16px;
+-}
+-
+-.admin-report-metric {
+-    padding: 12px;
+-    border: 1px solid var(--color-border);
+-    border-radius: 10px;
+-    background: var(--color-surface);
+-}
+-
+-.admin-report-metric span {
+-    display: block;
+-    font-size: 12px;
+-    color: var(--color-muted-foreground);
+-}
+-
+-.admin-report-metric strong {
+-    display: block;
+-    margin-top: 4px;
+-    font-size: 18px;
+-}
+-
+-.admin-report-table-wrap {
+-    overflow-x: auto;
+-}
+-
+-.admin-report-table {
+-    width: 100%;
+-    border-collapse: collapse;
+-    font-size: 14px;
+-    background: var(--color-surface);
+-    border-radius: 10px;
+-    overflow: hidden;
+-}
+-
+-.admin-report-table th,
+-.admin-report-table td {
+-    padding: 10px 12px;
+-    text-align: left;
+-    border-bottom: 1px solid var(--color-border);
+-}
+-
+-.admin-report-table th {
+-    font-size: 12px;
+-    color: var(--color-muted-foreground);
+-}
+\ No newline at end of file
+diff --git a/src/pages/AdminDashboard.jsx b/src/pages/AdminDashboard.jsx
+index 03f0046..5637d50 100644
+--- a/src/pages/AdminDashboard.jsx
++++ b/src/pages/AdminDashboard.jsx
+@@ -16,29 +16,8 @@ function formatMinutes(min) {
+     return m ? `${h} hr ${m} min` : `${h} hr`
+ }
+ 
+-function getLocalTodayDateString() {
+-    const now = new Date()
+-    const year = now.getFullYear()
+-    const month = String(now.getMonth() + 1).padStart(2, '0')
+-    const day = String(now.getDate()).padStart(2, '0')
+-    return `${year}-${month}-${day}`
+-}
+-
+-function validateReportDateRange(startDate, endDate, todayStr) {
+-    if (!startDate && !endDate) {
+-        return 'Please select at least one date (start date or end date) before creating a report.'
+-    }
+-    if (endDate && endDate > todayStr) {
+-        return 'End date cannot be after the current date. Please select a different end date.'
+-    }
+-    if (startDate && startDate > todayStr) {
+-        return 'Start date cannot be after the current date. Please select a different start date.'
+-    }
+-    if (startDate && endDate && startDate > endDate) {
+-        return 'Start date cannot be after end date (and end date cannot be before start date). Please choose different dates.'
+-    }
+-    return ''
+-}
++// JUSTIN (11-30): the Reports section that was here moved to its own page,
++// AdminReportsPage.jsx (the "Reports" tab next to Queues).
+ 
+ function AdminDashboard(){
+     // services live in state so the Open/Close button can change them
+@@ -107,119 +86,6 @@ function AdminDashboard(){
+         })
+     }, [])
+ 
+-    // On-demand report state and handlers
+-    const [startDate, setStartDate] = useState('')
+-    const [endDate, setEndDate] = useState('')
+-    const [report, setReport] = useState(null)
+-    const [reportLoading, setReportLoading] = useState(false)
+-    const [reportError, setReportError] = useState('')
+-    const todayStr = getLocalTodayDateString()
+-
+-    async function handleCreateReport(e) {
+-        e.preventDefault()
+-
+-        const validationMessage = validateReportDateRange(startDate, endDate, todayStr)
+-        if (validationMessage) {
+-            setReportError(validationMessage)
+-            return
+-        }
+-
+-        setReportLoading(true)
+-        setReportError('')
+-
+-        try {
+-            const params = new URLSearchParams()
+-            if (startDate) params.set('startDate', startDate)
+-            if (endDate) params.set('endDate', endDate)
+-
+-            const query = params.toString()
+-            const url = query ? `/api/adminDash/report?${query}` : '/api/adminDash/report'
+-
+-            const res = await fetch(url, {
+-                headers: {
+-                    Authorization: `Bearer ${localStorage.getItem('token')}`,
+-                },
+-            })
+-            const data = await res.json()
+-
+-            if (!res.ok) {
+-                setReportError(data.error || 'Could not generate report.')
+-                return
+-            }
+-
+-            setReport(data)
+-        } catch {
+-            setReportError('Could not reach the server.')
+-        } finally {
+-            setReportLoading(false)
+-        }
+-    }
+-
+-    function handleExportCsv() {
+-        if (!report) return
+-
+-        const headers = [
+-            'Service',
+-            'Total Parties',
+-            'Served',
+-            'Cancelled',
+-            'Avg Wait (min)',
+-            'Bribe Revenue ($)',
+-        ]
+-
+-        const rows = report.byService.map((row) => [
+-            `"${String(row.serviceName).replaceAll('"', '""')}"`,
+-            row.totalParties,
+-            row.servedCount,
+-            row.cancelledCount,
+-            row.avgWaitMinutes ?? '',
+-            Number(row.bribeRevenue ?? 0).toFixed(2),
+-        ])
+-
+-        const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
+-        const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' })
+-        const url = URL.createObjectURL(blob)
+-        const link = document.createElement('a')
+-        link.href = url
+-        link.download = `bribesmart-report-${new Date().toISOString().slice(0, 10)}.csv`
+-        link.click()
+-        URL.revokeObjectURL(url)
+-    }
+-
+-    async function handleExportPdf() {
+-        if (!report) return
+-
+-        try {
+-            const params = new URLSearchParams()
+-            if (startDate) params.set('startDate', startDate)
+-            if (endDate) params.set('endDate', endDate)
+-
+-            const query = params.toString()
+-            const url = query ? `/api/adminDash/report/pdf?${query}` : '/api/adminDash/report/pdf'
+-
+-            const res = await fetch(url, {
+-                headers: {
+-                    Authorization: `Bearer ${localStorage.getItem('token')}`,
+-                },
+-            })
+-
+-            if (!res.ok) {
+-                setReportError('Could not download PDF report.')
+-                return
+-            }
+-
+-            const blob = await res.blob()
+-            const downloadUrl = URL.createObjectURL(blob)
+-            const link = document.createElement('a')
+-            link.href = downloadUrl
+-            link.download = `bribesmart-report-${new Date().toISOString().slice(0, 10)}.pdf`
+-            link.click()
+-            URL.revokeObjectURL(downloadUrl)
+-        } catch {
+-            setReportError('Could not reach the server to download PDF.')
+-        }
+-    }
+-
+     return(
+     <div className="admin-page">
+         <div className="admin-header">
+@@ -254,137 +120,6 @@ function AdminDashboard(){
+                     )}
+             </div>
+ 
+-            <section className="admin-report-card">
+-                <div className="admin-report-header">
+-                    <div>
+-                        <h2 className="admin-report-title">Reports</h2>
+-                        <h4>Select an end date to receive a report from beginning to selected date</h4>
+-                    </div>
+-                </div>
+-
+-                <form className="admin-report-controls" onSubmit={handleCreateReport}>
+-                    <label className="admin-report-field">
+-                        <span>Start date</span>
+-                        <input
+-                            type="date"
+-                            max={todayStr}
+-                            value={startDate}
+-                            onChange={(e) => {
+-                                setStartDate(e.target.value)
+-                                if (reportError) setReportError('')
+-                            }}
+-                        />
+-                    </label>
+-
+-                    <label className="admin-report-field">
+-                        <span>End date</span>
+-                        <input
+-                            type="date"
+-                            max={todayStr}
+-                            value={endDate}
+-                            onChange={(e) => {
+-                                setEndDate(e.target.value)
+-                                if (reportError) setReportError('')
+-                            }}
+-                        />
+-                    </label>
+-
+-                    <div className="admin-report-actions">
+-                        <button
+-                            type="submit"
+-                            className="admin-service-button primary"
+-                            disabled={reportLoading}
+-                        >
+-                            {reportLoading ? 'Generating...' : 'Create Report'}
+-                        </button>
+-
+-                        {report && (
+-                            <>
+-                                <button
+-                                    type="button"
+-                                    className="admin-service-button outline"
+-                                    onClick={handleExportCsv}
+-                                >
+-                                    Export CSV
+-                                </button>
+-
+-                                <button
+-                                    type="button"
+-                                    className="admin-service-button outline"
+-                                    onClick={handleExportPdf}
+-                                >
+-                                    Export PDF
+-                                </button>
+-                            </>
+-                        )}
+-                    </div>
+-                </form>
+-
+-                {reportError && <p className="admin-report-error">{reportError}</p>}
+-
+-                {report && (
+-                    <div className="admin-report-results">
+-                        <div className="admin-report-summary-grid">
+-                            <div className="admin-report-metric">
+-                                <span>Total Parties</span>
+-                                <strong>{report.summary.totalParties}</strong>
+-                            </div>
+-                            <div className="admin-report-metric">
+-                                <span>Served</span>
+-                                <strong>{report.summary.servedCount}</strong>
+-                            </div>
+-                            <div className="admin-report-metric">
+-                                <span>Cancelled</span>
+-                                <strong>{report.summary.cancelledCount}</strong>
+-                            </div>
+-                            <div className="admin-report-metric">
+-                                <span>Avg Wait</span>
+-                                <strong>
+-                                    {report.summary.avgWaitMinutes != null
+-                                        ? formatMinutes(report.summary.avgWaitMinutes)
+-                                        : 'N/A'}
+-                                </strong>
+-                            </div>
+-                            <div className="admin-report-metric">
+-                                <span>Skip Revenue</span>
+-                                <strong>${Number(report.summary.totalBribeRevenue ?? 0).toFixed(2)}</strong>
+-                            </div>
+-                        </div>
+-
+-                        <div className="admin-report-table-wrap">
+-                            <table className="admin-report-table">
+-                                <thead>
+-                                    <tr>
+-                                        <th>Service</th>
+-                                        <th>Parties</th>
+-                                        <th>Served</th>
+-                                        <th>Cancelled</th>
+-                                        <th>Avg Wait</th>
+-                                        <th>Skip Revenue</th>
+-                                    </tr>
+-                                </thead>
+-                                <tbody>
+-                                    {report.byService.map((row) => (
+-                                        <tr key={row.serviceId}>
+-                                            <td>{row.serviceName}</td>
+-                                            <td>{row.totalParties}</td>
+-                                            <td>{row.servedCount}</td>
+-                                            <td>{row.cancelledCount}</td>
+-                                            <td>
+-                                                {row.avgWaitMinutes != null
+-                                                    ? formatMinutes(row.avgWaitMinutes)
+-                                                    : '—'}
+-                                            </td>
+-                                            <td>${Number(row.bribeRevenue ?? 0).toFixed(2)}</td>
+-                                        </tr>
+-                                    ))}
+-                                </tbody>
+-                            </table>
+-                        </div>
+-                    </div>
+-                )}
+-            </section>
+-
+             <div>
+                 <h1 className="admin-service-header">Services</h1>
+                 {/* one card per service, closed services get faded out a bit */}
+diff --git a/src/pages/AdminReportsPage.css b/src/pages/AdminReportsPage.css
+new file mode 100644
+index 0000000..eb2a6a4
+--- /dev/null
++++ b/src/pages/AdminReportsPage.css
+@@ -0,0 +1,214 @@
++/* Reports page (Vincent's report styles, moved here from AdminDashboard.css by Justin 11-30) */
++
++.admin-reports-page {
++    max-width: 1100px;
++    margin: 0 auto;
++    padding: 32px 16px;
++}
++
++/* page title, same look as the Guest Queue page header */
++.admin-reports-header {
++    margin-bottom: 24px;
++}
++
++.admin-reports-brand {
++    margin: 0 0 8px;
++    color: var(--color-primary-text);
++    font-size: 12px;
++    font-weight: 600;
++    letter-spacing: 0.15em;
++    text-transform: uppercase;
++}
++
++.admin-reports-header h1 {
++    margin: 0;
++    font-size: 24px;
++    letter-spacing: -0.01em;
++}
++
++.admin-reports-subtitle {
++    max-width: 640px;
++    margin: 8px 0 0;
++    font-size: 14px;
++    color: var(--color-muted-foreground);
++}
++
++/* the box around the date pickers and results */
++.admin-report-card {
++    padding: 20px;
++    border: 1px solid var(--color-border);
++    border-radius: 12px;
++    background: linear-gradient(to bottom, var(--color-surface), var(--color-primary-soft));
++}
++
++.admin-report-controls {
++    display: flex;
++    flex-wrap: wrap;
++    align-items: flex-end;
++    gap: 12px;
++}
++
++.admin-report-field {
++    display: flex;
++    flex-direction: column;
++    gap: 4px;
++    font-size: 12px;
++    color: var(--color-muted-foreground);
++}
++
++.admin-report-field input {
++    height: 36px;
++    padding: 0 10px;
++    border: 1px solid var(--color-border);
++    border-radius: 8px;
++    background: var(--color-surface);
++    color: var(--color-foreground);
++    font: inherit;
++    font-size: 14px;
++}
++
++.admin-report-actions {
++    display: flex;
++    flex-wrap: wrap;
++    gap: 8px;
++}
++
++/* same look as the buttons on the Overview page (admin-service-button), copied so this page stands on its own */
++.admin-report-button {
++    display: flex;
++    align-items: center;
++    gap: 6px;
++    height: 36px;
++    padding: 0 12px;
++    border: 1px solid transparent;
++    border-radius: 8px;
++    background: transparent;
++    color: var(--color-foreground);
++    font: inherit;
++    font-size: 14px;
++    font-weight: 500;
++    cursor: pointer;
++}
++
++/* filled purple: Create Report */
++.admin-report-button.primary {
++    background: var(--color-primary);
++}
++
++.admin-report-button.primary:hover {
++    background: var(--color-primary-hover);
++}
++
++.admin-report-button:disabled {
++    opacity: 0.6;
++    cursor: default;
++}
++
++/* border only: Export CSV / Export PDF */
++.admin-report-button.outline {
++    border-color: var(--color-border);
++}
++
++.admin-report-button.outline:hover {
++    background: var(--color-primary-soft);
++}
++
++.admin-report-error {
++    margin: 12px 0 0;
++    font-size: 14px;
++    color: var(--color-danger);
++}
++
++.admin-report-results {
++    margin-top: 20px;
++}
++
++.admin-report-summary-grid {
++    display: grid;
++    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
++    gap: 12px;
++    margin-bottom: 16px;
++}
++
++.admin-report-metric {
++    padding: 12px;
++    border: 1px solid var(--color-border);
++    border-radius: 10px;
++    background: var(--color-surface);
++}
++
++.admin-report-metric span {
++    display: block;
++    font-size: 12px;
++    color: var(--color-muted-foreground);
++}
++
++.admin-report-metric strong {
++    display: block;
++    margin-top: 4px;
++    font-size: 18px;
++}
++
++/* tables scroll sideways on small phones instead of squishing */
++.admin-report-table-wrap {
++    overflow-x: auto;
++}
++
++.admin-report-table {
++    width: 100%;
++    border-collapse: collapse;
++    font-size: 14px;
++    background: var(--color-surface);
++    border-radius: 10px;
++    overflow: hidden;
++}
++
++.admin-report-table th,
++.admin-report-table td {
++    padding: 10px 12px;
++    text-align: left;
++    border-bottom: 1px solid var(--color-border);
++}
++
++.admin-report-table th {
++    font-size: 12px;
++    color: var(--color-muted-foreground);
++}
++
++/* "Services" and "Customers" headings */
++.admin-report-subtitle {
++    margin: 20px 0 8px;
++    font-size: 16px;
++}
++
++.admin-report-empty {
++    margin: 0;
++    font-size: 14px;
++    color: var(--color-muted-foreground);
++}
++
++/* one closed box per customer, click the top line to see their visits */
++.admin-report-customer {
++    margin-bottom: 8px;
++    border: 1px solid var(--color-border);
++    border-radius: 10px;
++    background: var(--color-surface);
++}
++
++.admin-report-customer summary {
++    display: flex;
++    flex-wrap: wrap;
++    gap: 4px 12px;
++    padding: 10px 12px;
++    cursor: pointer;
++}
++
++.admin-report-customer summary span {
++    font-size: 13px;
++    color: var(--color-muted-foreground);
++}
++
++.admin-report-customer .admin-report-table {
++    border-top: 1px solid var(--color-border);
++    border-radius: 0 0 10px 10px;
++}
+diff --git a/src/pages/AdminReportsPage.jsx b/src/pages/AdminReportsPage.jsx
+new file mode 100644
+index 0000000..9ce7540
+--- /dev/null
++++ b/src/pages/AdminReportsPage.jsx
+@@ -0,0 +1,381 @@
++import { useState } from 'react'
++import { Download, FileText } from 'lucide-react'
++import './AdminReportsPage.css'
++
++// Reports page (staff only, it's inside AdminLayout). Vincent built the reports on the
++// Admin Dashboard; Justin (11-30) moved them to their own page next to the Queues tab.
++// How it works: pick dates -> Create Report (GET /api/adminDash/report) -> the numbers show
++// below -> Export CSV (made right here in the browser) or Export PDF (made by the server).
++
++// Turns minutes into text: 0 to "Now", 45 to "45 min", 135 to "2 hr 15 min".
++// Same helper as QueueStatusPage and AdminDashboard.
++function formatMinutes(min) {
++    if (min <= 0) return 'Now'
++    if (min < 60) return `${Math.round(min)} min`
++    const h = Math.floor(min / 60)
++    const m = Math.round(min % 60)
++    return m ? `${h} hr ${m} min` : `${h} hr`
++}
++
++// "$12.00" for money columns on the page
++function formatMoney(amount) {
++    return `$${Number(amount ?? 0).toFixed(2)}`
++}
++
++// one CSV cell. Text gets wrapped in quotes (and quotes inside it doubled),
++// so names with commas like "Dine-in · Party of 1–2" don't split into two columns.
++function csvCell(value) {
++    if (value === null || value === undefined) return ''
++    if (typeof value === 'number') return String(value)
++    return `"${String(value).replaceAll('"', '""')}"`
++}
++
++// today as YYYY-MM-DD in the admin's own time zone (what <input type="date"> uses)
++function getLocalTodayDateString() {
++    const now = new Date()
++    const year = now.getFullYear()
++    const month = String(now.getMonth() + 1).padStart(2, '0')
++    const day = String(now.getDate()).padStart(2, '0')
++    return `${year}-${month}-${day}`
++}
++
++// returns an error message, or '' when the dates are fine
++function validateReportDateRange(startDate, endDate, todayStr) {
++    if (!startDate && !endDate) {
++        return 'Please select at least one date (start date or end date) before creating a report.'
++    }
++    if (endDate && endDate > todayStr) {
++        return 'End date cannot be after the current date. Please select a different end date.'
++    }
++    if (startDate && startDate > todayStr) {
++        return 'Start date cannot be after the current date. Please select a different start date.'
++    }
++    if (startDate && endDate && startDate > endDate) {
++        return 'Start date cannot be after end date (and end date cannot be before start date). Please choose different dates.'
++    }
++    return ''
++}
++
++// the ?startDate=...&endDate=... part of the URL, only with the dates that were picked
++function dateQuery(startDate, endDate) {
++    const params = new URLSearchParams()
++    if (startDate) params.set('startDate', startDate)
++    if (endDate) params.set('endDate', endDate)
++    const query = params.toString()
++    return query ? `?${query}` : ''
++}
++
++// makes the browser download a file: point a hidden link at it and click it
++function downloadFile(blob, fileName) {
++    const url = URL.createObjectURL(blob)
++    const link = document.createElement('a')
++    link.href = url
++    link.download = fileName
++    link.click()
++    URL.revokeObjectURL(url)
++}
++
++export default function AdminReportsPage() {
++    const [startDate, setStartDate] = useState('')
++    const [endDate, setEndDate] = useState('')
++    const [report, setReport] = useState(null)
++    const [reportLoading, setReportLoading] = useState(false)
++    const [reportError, setReportError] = useState('')
++    const todayStr = getLocalTodayDateString()
++
++    async function handleCreateReport(e) {
++        e.preventDefault()
++
++        const validationMessage = validateReportDateRange(startDate, endDate, todayStr)
++        if (validationMessage) {
++            setReportError(validationMessage)
++            return
++        }
++
++        setReportLoading(true)
++        setReportError('')
++
++        try {
++            const res = await fetch(`/api/adminDash/report${dateQuery(startDate, endDate)}`, {
++                headers: {
++                    Authorization: `Bearer ${localStorage.getItem('token')}`,
++                },
++            })
++            const data = await res.json()
++
++            if (!res.ok) {
++                setReportError(data.error || 'Could not generate report.')
++                return
++            }
++
++            setReport(data)
++        } catch {
++            setReportError('Could not reach the server.')
++        } finally {
++            setReportLoading(false)
++        }
++    }
++
++    // the CSV has every part of the report: the summary, the per-service table,
++    // then one row per customer visit (their history). Each part gets a title line
++    // and a blank line after it, so it reads fine in Excel.
++    function handleExportCsv() {
++        if (!report) return
++
++        const range = `${report.filters.startDate || 'Beginning'} to ${report.filters.endDate || 'Present'}`
++        const lines = [
++            csvCell('BribeSmart Queue & Revenue Report'),
++            [csvCell('Date range'), csvCell(range)].join(','),
++            '',
++            csvCell('Summary'),
++            ['Total Parties', 'Served', 'Cancelled', 'Waiting', 'Avg Wait (min)', 'Skip Revenue ($)'].map(csvCell).join(','),
++            [
++                report.summary.totalParties,
++                report.summary.servedCount,
++                report.summary.cancelledCount,
++                report.summary.waitingCount,
++                report.summary.avgWaitMinutes,
++                Number(report.summary.totalBribeRevenue ?? 0).toFixed(2),
++            ].map(csvCell).join(','),
++            '',
++            csvCell('Services'),
++            ['Service', 'Total Parties', 'Served', 'Cancelled', 'Avg Wait (min)', 'Skip Revenue ($)'].map(csvCell).join(','),
++            ...report.byService.map((row) => [
++                row.serviceName,
++                row.totalParties,
++                row.servedCount,
++                row.cancelledCount,
++                row.avgWaitMinutes,
++                Number(row.bribeRevenue ?? 0).toFixed(2),
++            ].map(csvCell).join(',')),
++            '',
++            csvCell('Customer Visit History'),
++            ['Customer', 'Date', 'Service', 'Party Size', 'Status', 'Wait (min)', 'Paid to Skip ($)'].map(csvCell).join(','),
++            ...report.customers.flatMap((customer) =>
++                customer.history.map((visit) => [
++                    customer.name,
++                    visit.date,
++                    visit.serviceName,
++                    visit.partySize,
++                    visit.status,
++                    visit.waitMinutes,
++                    visit.paid.toFixed(2),
++                ].map(csvCell).join(','))
++            ),
++        ]
++
++        // the invisible \uFEFF character at the start tells Excel the file is UTF-8, so "·" and "–" show up right
++        const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' })
++        downloadFile(blob, `bribesmart-report-${todayStr}.csv`)
++    }
++
++    async function handleExportPdf() {
++        if (!report) return
++
++        try {
++            const res = await fetch(`/api/adminDash/report/pdf${dateQuery(startDate, endDate)}`, {
++                headers: {
++                    Authorization: `Bearer ${localStorage.getItem('token')}`,
++                },
++            })
++
++            if (!res.ok) {
++                setReportError('Could not download PDF report.')
++                return
++            }
++
++            downloadFile(await res.blob(), `bribesmart-report-${todayStr}.pdf`)
++        } catch {
++            setReportError('Could not reach the server to download PDF.')
++        }
++    }
++
++    return (
++        <div className="admin-reports-page">
++            <div className="admin-reports-header">
++                <p className="admin-reports-brand">BribeSmart</p>
++                <h1>Reports</h1>
++                <p className="admin-reports-subtitle">
++                    Queue activity, wait times, skip revenue and customer visit history.
++                    Pick a start date, an end date, or both. An empty start means from the
++                    beginning, an empty end means up to today.
++                </p>
++            </div>
++
++            <section className="admin-report-card">
++                <form className="admin-report-controls" onSubmit={handleCreateReport}>
++                    <label className="admin-report-field">
++                        <span>Start date</span>
++                        <input
++                            type="date"
++                            max={todayStr}
++                            value={startDate}
++                            onChange={(e) => {
++                                setStartDate(e.target.value)
++                                if (reportError) setReportError('')
++                            }}
++                        />
++                    </label>
++
++                    <label className="admin-report-field">
++                        <span>End date</span>
++                        <input
++                            type="date"
++                            max={todayStr}
++                            value={endDate}
++                            onChange={(e) => {
++                                setEndDate(e.target.value)
++                                if (reportError) setReportError('')
++                            }}
++                        />
++                    </label>
++
++                    <div className="admin-report-actions">
++                        <button
++                            type="submit"
++                            className="admin-report-button primary"
++                            disabled={reportLoading}
++                        >
++                            <FileText size={14} /> {reportLoading ? 'Generating...' : 'Create Report'}
++                        </button>
++
++                        {report && (
++                            <>
++                                <button
++                                    type="button"
++                                    className="admin-report-button outline"
++                                    onClick={handleExportCsv}
++                                >
++                                    <Download size={14} /> Export CSV
++                                </button>
++
++                                <button
++                                    type="button"
++                                    className="admin-report-button outline"
++                                    onClick={handleExportPdf}
++                                >
++                                    <Download size={14} /> Export PDF
++                                </button>
++                            </>
++                        )}
++                    </div>
++                </form>
++
++                {reportError && <p className="admin-report-error">{reportError}</p>}
++
++                {report && (
++                    <div className="admin-report-results">
++                        <div className="admin-report-summary-grid">
++                            <div className="admin-report-metric">
++                                <span>Total Parties</span>
++                                <strong>{report.summary.totalParties}</strong>
++                            </div>
++                            <div className="admin-report-metric">
++                                <span>Served</span>
++                                <strong>{report.summary.servedCount}</strong>
++                            </div>
++                            <div className="admin-report-metric">
++                                <span>Cancelled</span>
++                                <strong>{report.summary.cancelledCount}</strong>
++                            </div>
++                            <div className="admin-report-metric">
++                                <span>Avg Wait</span>
++                                <strong>
++                                    {report.summary.avgWaitMinutes != null
++                                        ? formatMinutes(report.summary.avgWaitMinutes)
++                                        : 'N/A'}
++                                </strong>
++                            </div>
++                            <div className="admin-report-metric">
++                                <span>Skip Revenue</span>
++                                <strong>{formatMoney(report.summary.totalBribeRevenue)}</strong>
++                            </div>
++                        </div>
++
++                        <h3 className="admin-report-subtitle">Services</h3>
++                        <div className="admin-report-table-wrap">
++                            <table className="admin-report-table">
++                                <thead>
++                                    <tr>
++                                        <th>Service</th>
++                                        <th>Parties</th>
++                                        <th>Served</th>
++                                        <th>Cancelled</th>
++                                        <th>Avg Wait</th>
++                                        <th>Skip Revenue</th>
++                                    </tr>
++                                </thead>
++                                <tbody>
++                                    {report.byService.map((row) => (
++                                        <tr key={row.serviceId}>
++                                            <td>{row.serviceName}</td>
++                                            <td>{row.totalParties}</td>
++                                            <td>{row.servedCount}</td>
++                                            <td>{row.cancelledCount}</td>
++                                            <td>
++                                                {row.avgWaitMinutes != null
++                                                    ? formatMinutes(row.avgWaitMinutes)
++                                                    : '—'}
++                                            </td>
++                                            <td>{formatMoney(row.bribeRevenue)}</td>
++                                        </tr>
++                                    ))}
++                                </tbody>
++                            </table>
++                        </div>
++
++                        {/* customers + their visit history. <details> is plain HTML:
++                            click the summary line to open or close it, no state needed. */}
++                        <h3 className="admin-report-subtitle">Customers</h3>
++                        {report.customers.length === 0 ? (
++                            <p className="admin-report-empty">No customer visits in this date range.</p>
++                        ) : (
++                            report.customers.map((customer) => (
++                                <details className="admin-report-customer" key={customer.userId}>
++                                    <summary>
++                                        <strong>{customer.name}</strong>
++                                        <span>
++                                            {customer.visits} visit{customer.visits === 1 ? '' : 's'} ·{' '}
++                                            {customer.servedCount} served · {customer.cancelledCount} cancelled ·{' '}
++                                            {formatMoney(customer.totalPaid)} paid to skip
++                                        </span>
++                                    </summary>
++                                    <div className="admin-report-table-wrap">
++                                        <table className="admin-report-table">
++                                            <thead>
++                                                <tr>
++                                                    <th>Date</th>
++                                                    <th>Service</th>
++                                                    <th>Party</th>
++                                                    <th>Status</th>
++                                                    <th>Wait</th>
++                                                    <th>Paid</th>
++                                                </tr>
++                                            </thead>
++                                            <tbody>
++                                                {customer.history.map((visit) => (
++                                                    <tr key={visit.entryId}>
++                                                        <td>{visit.date}</td>
++                                                        <td>{visit.serviceName}</td>
++                                                        <td>{visit.partySize}</td>
++                                                        <td>{visit.status}</td>
++                                                        <td>
++                                                            {visit.waitMinutes != null
++                                                                ? formatMinutes(visit.waitMinutes)
++                                                                : '—'}
++                                                        </td>
++                                                        <td>{formatMoney(visit.paid)}</td>
++                                                    </tr>
++                                                ))}
++                                            </tbody>
++                                        </table>
++                                    </div>
++                                </details>
++                            ))
++                        )}
++                    </div>
++                )}
++            </section>
++        </div>
++    )
++}

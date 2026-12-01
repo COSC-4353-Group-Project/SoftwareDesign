@@ -1,0 +1,214 @@
+/* Reports page (Vincent's report styles, moved here from AdminDashboard.css by Justin 11-30) */
+
+.admin-reports-page {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 32px 16px;
+}
+
+/* page title, same look as the Guest Queue page header */
+.admin-reports-header {
+    margin-bottom: 24px;
+}
+
+.admin-reports-brand {
+    margin: 0 0 8px;
+    color: var(--color-primary-text);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+}
+
+.admin-reports-header h1 {
+    margin: 0;
+    font-size: 24px;
+    letter-spacing: -0.01em;
+}
+
+.admin-reports-subtitle {
+    max-width: 640px;
+    margin: 8px 0 0;
+    font-size: 14px;
+    color: var(--color-muted-foreground);
+}
+
+/* the box around the date pickers and results */
+.admin-report-card {
+    padding: 20px;
+    border: 1px solid var(--color-border);
+    border-radius: 12px;
+    background: linear-gradient(to bottom, var(--color-surface), var(--color-primary-soft));
+}
+
+.admin-report-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 12px;
+}
+
+.admin-report-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--color-muted-foreground);
+}
+
+.admin-report-field input {
+    height: 36px;
+    padding: 0 10px;
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    background: var(--color-surface);
+    color: var(--color-foreground);
+    font: inherit;
+    font-size: 14px;
+}
+
+.admin-report-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+/* same look as the buttons on the Overview page (admin-service-button), copied so this page stands on its own */
+.admin-report-button {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 36px;
+    padding: 0 12px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--color-foreground);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+/* filled purple: Create Report */
+.admin-report-button.primary {
+    background: var(--color-primary);
+}
+
+.admin-report-button.primary:hover {
+    background: var(--color-primary-hover);
+}
+
+.admin-report-button:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+/* border only: Export CSV / Export PDF */
+.admin-report-button.outline {
+    border-color: var(--color-border);
+}
+
+.admin-report-button.outline:hover {
+    background: var(--color-primary-soft);
+}
+
+.admin-report-error {
+    margin: 12px 0 0;
+    font-size: 14px;
+    color: var(--color-danger);
+}
+
+.admin-report-results {
+    margin-top: 20px;
+}
+
+.admin-report-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+}
+
+.admin-report-metric {
+    padding: 12px;
+    border: 1px solid var(--color-border);
+    border-radius: 10px;
+    background: var(--color-surface);
+}
+
+.admin-report-metric span {
+    display: block;
+    font-size: 12px;
+    color: var(--color-muted-foreground);
+}
+
+.admin-report-metric strong {
+    display: block;
+    margin-top: 4px;
+    font-size: 18px;
+}
+
+/* tables scroll sideways on small phones instead of squishing */
+.admin-report-table-wrap {
+    overflow-x: auto;
+}
+
+.admin-report-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+    background: var(--color-surface);
+    border-radius: 10px;
+    overflow: hidden;
+}
+
+.admin-report-table th,
+.admin-report-table td {
+    padding: 10px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--color-border);
+}
+
+.admin-report-table th {
+    font-size: 12px;
+    color: var(--color-muted-foreground);
+}
+
+/* "Services" and "Customers" headings */
+.admin-report-subtitle {
+    margin: 20px 0 8px;
+    font-size: 16px;
+}
+
+.admin-report-empty {
+    margin: 0;
+    font-size: 14px;
+    color: var(--color-muted-foreground);
+}
+
+/* one closed box per customer, click the top line to see their visits */
+.admin-report-customer {
+    margin-bottom: 8px;
+    border: 1px solid var(--color-border);
+    border-radius: 10px;
+    background: var(--color-surface);
+}
+
+.admin-report-customer summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    padding: 10px 12px;
+    cursor: pointer;
+}
+
+.admin-report-customer summary span {
+    font-size: 13px;
+    color: var(--color-muted-foreground);
+}
+
+.admin-report-customer .admin-report-table {
+    border-top: 1px solid var(--color-border);
+    border-radius: 0 0 10px 10px;
+}
